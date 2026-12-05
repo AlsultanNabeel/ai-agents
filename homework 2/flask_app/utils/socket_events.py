@@ -19,9 +19,9 @@ HOW EVENTS WORK:
 """
 
 from flask_socketio import emit
-from flask import current_app 
+from flask import current_app, request
 from flask_app import socketio
-from flask_app.utils.llm import handle_ai_chat_request
+from flask_app.utils.llm import PENDING_ACTIONS, process_chat_request
 
 # This is set by create_app() in __init__.py so this file can use the database.
 
@@ -51,7 +51,8 @@ def handle_message(data):
     import uuid
     request_id = uuid.uuid4().hex[:8]
     print(f"[TRACE {request_id}] New chat request")
-    user_message = data.get('message', '').strip()
+    raw_message = data.get('message', '') if isinstance(data, dict) else ''
+    user_message = raw_message.strip() if isinstance(raw_message, str) else ''
 
     if not user_message:
         return
@@ -60,20 +61,23 @@ def handle_message(data):
     # This is what makes it a "resume reviewer" rather than a generic chatbot.
     
 
-    # Send the message to OpenRouter and get the AI's reply.
-    # If anything goes wrong (bad key, no internet, API error), we catch the
-    # exception and emit a helpful error message instead of hanging silently.
     try:
-      ai_response = handle_ai_chat_request(
-            db, role="Orchestrator", message=user_message
-    )
+        ai_response = process_chat_request(
+            db, user_message, client_id=getattr(request, 'sid', 'default'),
+            request_id=request_id,
+        )
     except Exception as error:
-        import traceback
-        traceback.print_exc()
-        ai_response = f"⚠️ Could not reach the AI: {error}"
+        print(f"[TRACE {request_id}] route=error reason=unexpected handler failure approval=none outcome={error}")
+        ai_response = "I couldn't complete that request safely. Please try again."
 
     # Emit the reply back — the browser's socket.on('receive_message') picks this up
     emit('receive_message', {'response': ai_response})
+
+
+@socketio.on('disconnect')
+def clear_pending_action():
+    """A disconnected browser cannot later approve an old pending action."""
+    PENDING_ACTIONS.pop(getattr(request, 'sid', None), None)
 
 
 def build_resume_system_prompt(db):

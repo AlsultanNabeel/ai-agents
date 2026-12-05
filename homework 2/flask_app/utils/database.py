@@ -19,11 +19,15 @@ HOW THE DATA IS ORGANIZED:
 import sqlite3
 import csv
 import json
+import math
 import os
 from io import StringIO
 
 # Path to the SQLite database file — created automatically on first run
-DB_PATH = 'flask_app/database/resume.db'
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DB_PATH = os.path.join(PROJECT_ROOT, 'flask_app', 'database', 'resume.db')
+DEFAULT_SEED_DIR = os.path.join(PROJECT_ROOT, 'flask_app', 'database', 'initial_data')
+DEFAULT_SCHEMA_DIR = os.path.join(PROJECT_ROOT, 'flask_app', 'database', 'create_tables')
 
 # Tables must be created in this order because of foreign key relationships.
 # For example, 'positions' references 'institutions', so institutions must exist first.
@@ -40,13 +44,15 @@ class database:
         data = db.getResumeData()     # returns the full resume as a dict
     """
 
-    def __init__(self):
+    def __init__(self, db_path=None, seed_dir=None):
         """
         Store the path to the database file.
         Unlike PostgreSQL, SQLite needs no username, password, or host —
         just a file path.
         """
-        self.db_path = DB_PATH
+        self.db_path = os.path.abspath(db_path or DB_PATH)
+        self.seed_dir = os.path.abspath(seed_dir or DEFAULT_SEED_DIR)
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
 
     # ------------------------------------------------------------------
     # CORE QUERY FUNCTION
@@ -94,7 +100,7 @@ class database:
     # TABLE SETUP
     # ------------------------------------------------------------------
 
-    def createTables(self, purge=False):
+    def createTables(self, purge=False, seed_dir=None):
         """
         Create all database tables and load initial data from CSV files.
 
@@ -105,32 +111,47 @@ class database:
         #           The INSERT statements would try to insert duplicate IDs.
         #           Try it — comment out purge=True in __init__.py and restart.
         """
-        data_folder = 'flask_app/database/'
+        seed_dir = os.path.abspath(seed_dir or self.seed_dir)
 
                                                     # Check whether the database already exists
-        is_new_database = (
-                         not os.path.exists(self.db_path)
-                        or os.path.getsize(self.db_path) == 0
-                                                    )
+        is_new_database = not os.path.exists(self.db_path) or os.path.getsize(self.db_path) == 0
 
         if purge:
             for table in reversed(TABLE_ORDER):
                 self.query(f"DROP TABLE IF EXISTS {table}")
 
         for table in TABLE_ORDER:
-            self._create_table(data_folder, table)
+            self._create_table(DEFAULT_SCHEMA_DIR, table)
 
         if is_new_database or purge:
             for table in TABLE_ORDER:
-                self._seed_table(data_folder, table)
+                if table != 'llm_roles':
+                    self._seed_table(seed_dir, table)
+
+        # Prompt edits should take effect on every launch, while user data remains persistent.
+        self._seed_table(seed_dir, 'llm_roles', replace=True)
+        self._migrate_embeddings_table()
+
+    def _migrate_embeddings_table(self):
+        columns = {row['name'] for row in self.query("PRAGMA table_info(embeddings)")}
+        if 'source_text' not in columns:
+            self.query("ALTER TABLE embeddings ADD COLUMN source_text TEXT")
+        self.query(
+            "DELETE FROM embeddings WHERE embedding_id NOT IN "
+            "(SELECT MAX(embedding_id) FROM embeddings GROUP BY record_type, record_id)"
+        )
+        self.query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_embeddings_record "
+            "ON embeddings(record_type, record_id)"
+        )
 
     def _create_table(self, data_folder, table):
         """Read the .sql file for a table and execute it."""
-        sql_file = os.path.join(data_folder, 'create_tables', f'{table}.sql')
+        sql_file = os.path.join(data_folder, f'{table}.sql')
         with open(sql_file) as f:
             self.query(f.read())
 
-    def _seed_table(self, data_folder, table):
+    def _seed_table(self, seed_dir, table, replace=False):
         """
         Load initial data from a CSV file into a table.
 
@@ -140,12 +161,14 @@ class database:
         # NOTE: Edit these CSV files to add your own resume data!
         #       Restart the app after editing to reload the database.
         """
-        csv_file = os.path.join(data_folder, 'initial_data', f'{table}.csv')
+        csv_file = os.path.join(seed_dir, f'{table}.csv')
+        if table == 'llm_roles' and not os.path.exists(csv_file):
+            csv_file = os.path.join(DEFAULT_SEED_DIR, f'{table}.csv')
 
         if not os.path.exists(csv_file):
             return
 
-        with open(csv_file) as f:
+        with open(csv_file, encoding='utf-8-sig', newline='') as f:
             reader = csv.DictReader(f)
             rows = list(reader)
 
@@ -155,6 +178,8 @@ class database:
         columns = list(rows[0].keys())
         placeholders = ', '.join(['?' for _ in columns])
         column_names = ', '.join(columns)
+        if replace:
+            self.query(f"DELETE FROM {table}")
         sql = f"INSERT OR IGNORE INTO {table} ({column_names}) VALUES ({placeholders})"
 
         # Convert "NULL" strings from CSV into Python None values
@@ -169,29 +194,6 @@ class database:
         cursor.executemany(sql, values)
         connection.commit()
         connection.close()
-        if table == "institutions":
-            from flask_app.utils.llm import get_embedding
-
-            institutions = self.query(
-                "SELECT inst_id, name, department, city FROM institutions"
-            )
-
-            for inst in institutions:
-                text = " ".join(
-                    str(inst[field])
-                    for field in ("name", "department", "city")
-                    if inst[field]
-                )
-
-                try:
-                    embedding = get_embedding(text)
-                    self.saveEmbedding(
-                        "institutions",
-                        inst["inst_id"],
-                        embedding
-                    )
-                except Exception as error:
-                    print(f"Embedding failed: {error}")
         print(f"  Loaded data for table: {table}")
 
        
@@ -336,83 +338,166 @@ class database:
         sql = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join(value_sql)})"
         self.query(sql, tuple(bound_params)) 
 
-    def saveEmbedding(self, record_type, record_id, embedding):
-        if not embedding or not any(v != 0 for v in embedding):
-            raise ValueError("Invalid embedding")
+    @staticmethod
+    def _valid_embedding(embedding):
+        return (
+            isinstance(embedding, list)
+            and bool(embedding)
+            and all(isinstance(value, (int, float)) and math.isfinite(value) for value in embedding)
+            and any(value != 0 for value in embedding)
+        )
 
+    def getSemanticRecords(self):
+        """Return each searchable resume record with the exact text to embed."""
+        records = []
+        queries = {
+            'institutions': """SELECT inst_id AS record_id,
+                trim(coalesce(name,'') || ' ' || coalesce(type,'') || ' ' ||
+                     coalesce(department,'') || ' ' || coalesce(city,'') || ' ' || coalesce(state,'')) AS text
+                FROM institutions""",
+            'positions': """SELECT p.position_id AS record_id,
+                trim(coalesce(p.title,'') || ' ' || coalesce(p.responsibilities,'') || ' ' || coalesce(i.name,'')) AS text
+                FROM positions p LEFT JOIN institutions i ON i.inst_id=p.inst_id""",
+            'experiences': """SELECT e.experience_id AS record_id,
+                trim(coalesce(e.name,'') || ' ' || coalesce(e.description,'') || ' ' ||
+                     coalesce(p.title,'') || ' ' || coalesce(i.name,'')) AS text
+                FROM experiences e LEFT JOIN positions p ON p.position_id=e.position_id
+                LEFT JOIN institutions i ON i.inst_id=p.inst_id""",
+            'skills': """SELECT s.skill_id AS record_id,
+                trim(coalesce(s.name,'') || ' skill level ' || coalesce(s.skill_level,'') || ' ' ||
+                     coalesce(e.name,'')) AS text
+                FROM skills s LEFT JOIN experiences e ON e.experience_id=s.experience_id""",
+        }
+        for record_type, sql in queries.items():
+            for row in self.query(sql):
+                records.append({
+                    'record_type': record_type,
+                    'record_id': row['record_id'],
+                    'text': row['text'],
+                })
+        return records
+
+    def saveEmbedding(self, record_type, record_id, embedding, source_text=''):
+        if not self._valid_embedding(embedding):
+            raise ValueError('Invalid embedding: expected a finite, non-zero vector')
+        connection = sqlite3.connect(self.db_path)
+        try:
+            connection.execute(
+                """INSERT INTO embeddings(record_type, record_id, source_text, embedding)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(record_type, record_id) DO UPDATE SET
+                   source_text=excluded.source_text, embedding=excluded.embedding""",
+                (record_type, record_id, source_text, json.dumps(embedding))
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def deleteEmbedding(self, record_type, record_id):
         self.query(
-            """DELETE FROM embeddings
-               WHERE record_type = ? AND record_id = ?""",
+            'DELETE FROM embeddings WHERE record_type = ? AND record_id = ?',
             (record_type, record_id)
         )
 
-        self.query(
-            """INSERT INTO embeddings
-               (record_type, record_id, embedding)
-               VALUES (?, ?, ?)""",
-            (record_type, record_id, json.dumps(embedding))
-        )
-
-    def semanticSearch(self, question, top_k=5):
-        import json
-        import math
-        from flask_app.utils.llm import get_embedding
-
-        query_embedding = get_embedding(question)
-
-        if not query_embedding or not any(query_embedding):
-            raise ValueError("Invalid query embedding")
-
-        stored = self.query(
-            "SELECT record_type, record_id, embedding FROM embeddings"
-        )
-
-        results = []
-
+    def syncEmbeddings(self, embedder=None):
+        """Create missing vectors and refresh vectors whose source text changed."""
+        batch_mode = embedder is None
+        if embedder is None:
+            from flask_app.utils.llm import get_embeddings
+            embedder = get_embeddings
+        current = self.getSemanticRecords()
+        current_keys = {(row['record_type'], row['record_id']) for row in current}
+        stored = self.query('SELECT record_type, record_id, source_text, embedding FROM embeddings')
+        stored_text = {(row['record_type'], row['record_id']): row['source_text'] for row in stored}
+        stored_vectors = {}
         for row in stored:
-            if row["record_type"] != "institutions":
+            try:
+                stored_vectors[(row['record_type'], row['record_id'])] = json.loads(row['embedding'])
+            except (TypeError, json.JSONDecodeError):
+                stored_vectors[(row['record_type'], row['record_id'])] = None
+        for row in stored:
+            key = (row['record_type'], row['record_id'])
+            if key not in current_keys:
+                self.deleteEmbedding(*key)
+
+        saved = 0
+        failures = 0
+        pending = []
+        for row in current:
+            key = (row['record_type'], row['record_id'])
+            if stored_text.get(key) == row['text'] and self._valid_embedding(stored_vectors.get(key)):
                 continue
+            if key in stored_text:
+                self.deleteEmbedding(*key)
+            pending.append(row)
 
-            vector = json.loads(row["embedding"])
+        if batch_mode and pending:
+            try:
+                vectors = embedder([row['text'] for row in pending])
+                if not isinstance(vectors, list) or len(vectors) != len(pending):
+                    raise ValueError('Embedding service returned the wrong number of vectors')
+                for row, vector in zip(pending, vectors):
+                    self.saveEmbedding(row['record_type'], row['record_id'], vector, row['text'])
+                    saved += 1
+            except Exception as error:
+                failures = len(pending)
+                print(f"[EMBEDDING] Could not index {failures} records: {error}")
+        else:
+            for row in pending:
+                try:
+                    vector = embedder(row['text'])
+                    self.saveEmbedding(row['record_type'], row['record_id'], vector, row['text'])
+                    saved += 1
+                except Exception as error:
+                    failures += 1
+                    print(f"[EMBEDDING] Could not index {row['record_type']} #{row['record_id']}: {error}")
+        return {'saved': saved, 'failures': failures}
 
-            if len(vector) != len(query_embedding):
+    def semanticSearch(self, question, top_k=5, record_types=None, embedder=None, include_below_threshold=False):
+        if embedder is None:
+            from flask_app.utils.llm import get_embedding
+            embedder = get_embedding
+        query_embedding = embedder(question)
+        if not self._valid_embedding(query_embedding):
+            raise ValueError('The query embedding is empty, zero, or invalid')
+
+        allowed = set(record_types) if record_types else None
+        records = {
+            (row['record_type'], row['record_id']): row['text']
+            for row in self.getSemanticRecords()
+        }
+        stored = self.query('SELECT record_type, record_id, source_text, embedding FROM embeddings')
+        try:
+            threshold = float(os.getenv('SEMANTIC_THRESHOLD', '0.40'))
+            if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+                raise ValueError('threshold must be between zero and one')
+        except (TypeError, ValueError):
+            threshold = 0.40
+        results = []
+        norm_query = math.sqrt(sum(value * value for value in query_embedding))
+        for row in stored:
+            key = (row['record_type'], row['record_id'])
+            text = records.get(key)
+            if text is None or (allowed and row['record_type'] not in allowed):
                 continue
-
-            dot = sum(a * b for a, b in zip(query_embedding, vector))
-            norm_a = math.sqrt(sum(a * a for a in query_embedding))
-            norm_b = math.sqrt(sum(b * b for b in vector))
-
-            if norm_a == 0 or norm_b == 0:
+            if row['source_text'] != text:
                 continue
-
-            score = dot / (norm_a * norm_b)
-            if score < 0.50:
+            try:
+                vector = json.loads(row['embedding'])
+            except (TypeError, json.JSONDecodeError):
                 continue
-
-            records = self.query(
-                "SELECT name, department, city FROM institutions WHERE inst_id = ?",
-                (row["record_id"],)
-            )
-
-            if not records:
+            if not self._valid_embedding(vector) or len(vector) != len(query_embedding):
                 continue
-
-            record = records[0]
-            text = " ".join(
-                str(record[field])
-                for field in ("name", "department", "city")
-                if record[field]
-            )
-
-            results.append({
-                "table": row["record_type"],
-                "record_id": row["record_id"],
-                "text": text,
-                "score": round(score, 4)
-            })
-
-        return sorted(
-            results,
-            key=lambda item: item["score"],
-            reverse=True
-        )[:top_k]
+            norm_vector = math.sqrt(sum(value * value for value in vector))
+            score = sum(a * b for a, b in zip(query_embedding, vector)) / (norm_query * norm_vector)
+            matched = score >= threshold
+            if matched or include_below_threshold:
+                results.append({
+                    'table': row['record_type'],
+                    'record_id': row['record_id'],
+                    'text': text,
+                    'score': round(score, 4),
+                    'matched': matched,
+                    'threshold': threshold,
+                })
+        return sorted(results, key=lambda item: item['score'], reverse=True)[:top_k]

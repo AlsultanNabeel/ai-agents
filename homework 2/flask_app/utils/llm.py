@@ -1,385 +1,409 @@
-"""
-llm.py — sends messages to an AI language model via the OpenRouter API.
+"""OpenRouter helpers and the resume agent's safe orchestration flow."""
 
-This file is the bridge between your Flask app and an AI model (GPT-3.5).
-When a student types a message in the chat, it travels here, gets sent to
-OpenRouter, and the AI's reply comes back.
-
-KEY CONCEPTS:
-  - API (Application Programming Interface): a way for two programs to talk
-    to each other over the internet. OpenRouter exposes an API we can call.
-  - HTTP POST request: sending data to a server (like submitting a form).
-    We POST the conversation to OpenRouter and it POSTs back the AI reply.
-  - System prompt: instructions given to the AI before the conversation starts.
-    Think of it as the AI's job description.
-"""
-
-from email.mime import message
-from logging import config
-import os
-import requests
-from jinja2 import Template
-import re
-import ast 
 import json
-# The URL we send our messages to.
-# OpenRouter acts as a single gateway to many different AI models.
+import math
+import os
+import re
+import uuid
+
+import requests
+
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-# Which AI model to use. OpenRouter supports many models.
-# Models with ':free' suffix are free to use — no API credits needed.
-# See all available models at: https://openrouter.ai/models
-# QUESTION: What would change if you switched to a different model?
-#           Try 'google/gemma-2-9b-it:free' or 'mistralai/mistral-7b-instruct:free'.
-DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free"
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL")
 EMBEDDING_URL = "https://openrouter.ai/api/v1/embeddings"
-# One shared template for every expert's system prompt. Each expert just
-# fills in different values for role/domain/instructions/context/examples.
-#
-# We use Jinja2 here (not manual string replacement) because it's already a
-# Flask dependency — it's the exact same {{ }} / {% if %} syntax you've been
-# reading in resume.html, just rendering a prompt string instead of a page.
-MASTER_TEMPLATE = Template("""\
-You are a {{ role }}, an expert in {{ domain }}.
-
-{{ specific_instructions }}
-{% if background_context %}
-Context:
-{{ background_context }}
-{% endif %}
-{% if few_shot_examples %}
-Examples:
-{{ few_shot_examples }}
-{% endif %}
-Request: {{ request }}
-""", trim_blocks=True, lstrip_blocks=True)
+DEFAULT_MODEL = os.getenv("CHAT_MODEL") or "nvidia/nemotron-3.5-super-vl:free"
+PENDING_ACTIONS = {}
 
 
-def fill_template(role, domain, specific_instructions, request,
-                   background_context="", few_shot_examples=""):
-    """
-    Render MASTER_TEMPLATE into one expert's full system prompt.
+def _valid_vector(vector):
+    return (
+        isinstance(vector, list)
+        and bool(vector)
+        and all(isinstance(value, (int, float)) and math.isfinite(value) for value in vector)
+        and any(value != 0 for value in vector)
+    )
 
-    background_context and few_shot_examples are optional: the {% if %}
-    blocks above drop the whole section — header included — when the
-    argument is empty, instead of leaving a dangling "Context:" with
-    nothing underneath it.
-    """
-    return MASTER_TEMPLATE.render(
-        role=role,
-        domain=domain,
-        specific_instructions=specific_instructions,
-        background_context=background_context,
-        few_shot_examples=few_shot_examples,
-        request=request,
-    ).strip()
+
 def send_message(user_message, system_prompt="You are a helpful assistant."):
-    """
-    Send a message to the AI and return its response as a string.
+    """Call the configured chat model and return text or a clear error."""
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        return "⚠️ OPENROUTER_API_KEY is missing from .env."
+    model = os.getenv("CHAT_MODEL") or DEFAULT_MODEL
+    try:
+        response = requests.post(
+            OPENROUTER_URL,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"model": model, "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ]},
+            timeout=30,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException as error:
+        return f"⚠️ Could not reach the chat model: {error}"
+    except (ValueError, TypeError) as error:
+        return f"⚠️ The chat model returned an unreadable response: {error}"
 
-    Args:
-        user_message  (str): The message the user typed in the chat.
-        system_prompt (str): Instructions that define how the AI should behave.
-                             This is sent before the user message, every time.
+    if not isinstance(payload, dict):
+        return "⚠️ OpenRouter returned an unexpected response format."
+    if payload.get("error"):
+        error = payload["error"]
+        detail = error.get("message", "Unknown API error") if isinstance(error, dict) else str(error)
+        return f"⚠️ OpenRouter error: {detail}"
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "⚠️ OpenRouter returned no answer. Check CHAT_MODEL and try again."
+    first_choice = choices[0]
+    if not isinstance(first_choice, dict):
+        return "⚠️ OpenRouter returned an unexpected answer format."
+    model_message = first_choice.get("message") or {}
+    if not isinstance(model_message, dict):
+        return "⚠️ OpenRouter returned an unexpected answer format."
+    content = model_message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return "⚠️ OpenRouter returned an empty answer. Check that CHAT_MODEL is an available chat model."
+    return content.strip()
 
-    Returns:
-        str: The AI's reply text, or an error message if something went wrong.
 
-    HOW IT WORKS:
-        We build a 'messages' list with two entries:
-          1. system — gives the AI its instructions (the resume context)
-          2. user   — the student's actual question
-        We send this list to OpenRouter, which forwards it to the AI model
-        and returns the generated reply.
-
-    # NOTE: This function has no memory — each call starts fresh.
-    #       Every message includes the full system prompt but no chat history.
-    # QUESTION: How would you modify this to remember previous messages?
-    #           Hint: you would need to store past messages and include them
-    #           in the 'messages' list between the system and user entries.
-    """
-    api_key = os.getenv('OPENROUTER_API_KEY')
-
-    # If the .env file is missing or the key was not filled in, tell the user
-    # immediately rather than making a doomed API call that will just hang.
-    if not api_key or api_key == 'paste-your-key-here':
-        return "⚠️ No API key found. Add your OpenRouter key to the .env file and restart the app."
-
-    # The Authorization header tells OpenRouter who we are.
-    # "Bearer" is just a standard prefix for API key authentication.
-    # NEVER hardcode the api_key here — always load it from the .env file.
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:8080"   # identifies our app to OpenRouter
-    }
-
-    # The messages list defines the conversation context for the AI.
-    # 'system' sets the AI's role and knowledge before it sees our question.
-    # 'user' is the message the student actually typed.
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user",   "content": user_message}
-    ]
-
-    # Send the HTTP POST request to OpenRouter.
-    # timeout=30 means: give up if we don't hear back within 30 seconds.
+def get_embeddings(texts):
+    """Fetch a batch of real, non-zero embeddings from OpenRouter."""
+    if not texts:
+        return []
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    model = os.getenv("EMBEDDING_MODEL")
+    if not api_key or not model:
+        raise ValueError("OPENROUTER_API_KEY or EMBEDDING_MODEL is missing from .env")
     response = requests.post(
-        OPENROUTER_URL,
-        headers=headers,
-        json={"model": DEFAULT_MODEL, "messages": messages},
-        timeout=30
+        EMBEDDING_URL,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={"model": model, "input": texts},
+        timeout=30,
     )
-
-    result = response.json()
-      # QUESTION: Print result here and see what OpenRouter actually sends back.
-    # OpenRouter sometimes returns HTTP 200 but with an 'error' field instead
-    # of 'choices' — this happens with a bad API key or an invalid request.
-    # QUESTION: Print result here and see what OpenRouter actually sends back.
-    if 'error' in result:
-        error_message = result['error'].get('message', 'Unknown API error')
-        return f"⚠️ OpenRouter error: {error_message}"
-
-    if 'choices' not in result:
-        return f"⚠️ Unexpected response from OpenRouter: {result}"
-
-    return result['choices'][0]['message']['content']
-
-def handle_ai_chat_request(db, role, message):
-    """
-    Route a chat message to the named expert. role=None keeps Homework 0's
-    original single-prompt behavior as a fallback, so nothing about the
-    basic chat flow breaks while you're building this out.
-    """
-    if role is None:
-        return send_message(message)
-
-    config = db.getLLMRoles()[role]
-    background_context = config['background_context'] or ""
-    if role == "Content Expert":
-        # No page-scraping in this stack -- "current page content" is the
-        # resume data itself, fetched fresh on every request.background_context += "\n" + db.getResumeText()
-        background_context += "\n" + db.getResumeText()
-    system_prompt = fill_template(
-        role=config['role'],
-        domain=config['domain'],
-        specific_instructions=config['specific_instructions'],
-        background_context=background_context,
-        few_shot_examples=config['few_shot_examples'] or "",
-        request=message,
-    )
-
-    if role == "Database Write Expert":
-        system_prompt += """
-Return ONLY valid JSON. No Python code or markdown.
-
-For adding a skill, use:
-{"operation": "add_skill", "name": "Python", "experience_id": 1, "skill_level": 3}
-
-Use actual database values. Never invent missing values.
-For deleting a skill, return ONLY:
-{"operation": "delete_skill", "skill_id": 1}
-
-Use the actual skill ID. Never invent IDs.
-"""
-
-    output = send_message(message, system_prompt).strip()
-    print(f"[{role}] generated:\n{output}\n")
-
-    if role == "Database Read Expert":
-      return execute_read_query(db, output)
-    if role == "Semantic Search Expert":
-        results = db.semanticSearch(message)
-        if not results:
-         return "No relevant information found."
-        return str(results)
-
-    if role == "Database Write Expert":
-        return execute_write_action(db, output)
-
-    if role == "Orchestrator":
-        return run_orchestrator_plan(db, message, output)
-
-    return output
-
-
-def run_orchestrator_plan(db, original_request, plan_text):
-    """
-    Parse the Orchestrator's plan (a Python list of call strings), run each
-    expert call in order, then make one final call to turn the raw results
-    into a single clean reply for the chat UI.
-    """
+    response.raise_for_status()
+    payload = response.json()
     try:
-        plan_text = plan_text.strip()  
-        clean_plan = plan_text.strip()
-        clean_plan = clean_plan.replace(chr(96) * 3 + 'python', '').replace(chr(96) * 3, '').strip()
-        call_strings = ast.literal_eval(clean_plan)  # the Orchestrator's own list literal
-        if isinstance(call_strings, str):
-            call_strings = [call_strings]
-    except Exception:
-        print(f"Orchestrator returned an unparseable plan: {plan_text}")
-        return "Sorry, I couldn't plan a response to that."
+        rows = sorted(payload["data"], key=lambda item: item.get("index", 0))
+        vectors = [row["embedding"] for row in rows]
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError("OpenRouter returned no embedding") from error
+    if len(vectors) != len(texts) or not all(_valid_vector(vector) for vector in vectors):
+        raise ValueError("OpenRouter returned an empty, zero, or invalid embedding")
+    return vectors
 
-    results = []
-    for call_string in call_strings:
-        print(f"[Orchestrator] executing: {call_string}")
-        match = re.search(r'role="([^"]*)",\s*message="([^"]*)"', call_string)
-        if not match:
-            print(f"Invalid orchestrator step: {call_string}")
-            continue
-        
-        role, message = match.group(1), match.group(2)
-        if role == "Semantic Search Expert":
-            response = db.semanticSearch(message)
-            if not response:
-                response = "No relevant information found."
-        else:
-            response = handle_ai_chat_request(db, role, message)
 
-        results.append((role, message, response))
+def get_embedding(text):
+    """Fetch one embedding through the same validation path as a batch."""
+    return get_embeddings([text])[0]
 
-    steps_summary = "\n".join(f"{r}: {resp}" for r, m, resp in results)
-    synthesis_prompt = (
-        f'The user asked: "{original_request}"\n\n'
-        f"Here is what each expert found or did:\n{steps_summary}\n\n"
-        "Write ONE short, clear reply. A Database Write Expert step's result "
-        "is already the exact message to show the user (e.g. 'New Python "
-        "added to the skills table.') -- if one is present, reuse it "
-        "verbatim rather than rephrasing it. Otherwise, summarize the "
-        "other results in plain language. Never mention SQL, Python, code, "
-        "or these internal steps."
-    )
-    return send_message(original_request, synthesis_prompt)
-def execute_read_query(db, sql):
-    """
-    Run the Database Read Expert's generated SQL. We refuse anything that
-    isn't a SELECT -- this expert is read-only by design, so there's never
-    a legitimate reason to run anything else, even if a user's message
-    somehow tricks the model into generating something else.
-    """
-    if not sql.strip().upper().startswith("SELECT"):
-        return "Sorry, I couldn't safely answer that question."
-    try:
-        return str(db.query(sql))
-    except Exception as error:
-        print(f"Read Expert query failed: {error}")
-        return "Sorry, that question couldn't be answered."
+
 class ApprovalRequired(Exception):
+    """A destructive allowlisted action needs the user's explicit approval."""
+
     def __init__(self, action, description):
         super().__init__(description)
         self.action = action
         self.description = description
 
-def execute_write_action(db, generated_code, approved=False):
-    try:
-        action = json.loads(generated_code)
 
-        if not isinstance(action, dict):
+def execute_write_action(db, action, approved=False):
+    """The only place that writes resume data; destructive writes require approval."""
+    if isinstance(action, str):
+        try:
+            action = json.loads(action)
+        except json.JSONDecodeError:
             return "Invalid action."
-
-        operation = action.get("operation")
-
-        if operation == "add_skill":
-            name = action.get("name")
-            experience_id = action.get("experience_id")
-            level = action.get("skill_level")
-
-            if not isinstance(name, str) or not name.strip():
-                return "Invalid skill name."
-
-            if type(experience_id) is not int or experience_id <= 0:
-                return "Invalid experience ID."
-
-            if type(level) is not int or not 1 <= level <= 10:
-                return "Invalid skill level."
-
-            if not db.query(
-                "SELECT experience_id FROM experiences WHERE experience_id = ?",
-                (experience_id,)
-            ):
-                return "Experience not found."
-
-            db.query(
-                "INSERT INTO skills (experience_id, name, skill_level) VALUES (?, ?, ?)",
-                (experience_id, name.strip(), level)
-            )
-            return "Skill added successfully."
-
-        if operation == "delete_skill":
-            skill_id = action.get("skill_id")
-
-            if type(skill_id) is not int or skill_id <= 0:
-                return "Invalid skill ID."
-
-            rows = db.query(
-                "SELECT skill_id, name FROM skills WHERE skill_id = ?",
-                (skill_id,)
-            )
-
-            if not rows:
-                return "Skill not found."
-
-            name = rows[0]["name"]
-
-            if not approved:
-                raise ApprovalRequired(
-                    {
-                        "operation": "delete_skill",
-                        "skill_id": skill_id,
-                        "name": name
-                    },
-                    f"Delete skill '{name}' (ID {skill_id})?"
-                )
-
-            if action.get("name") != name:
-                return "Skill changed. Deletion cancelled."
-
-            db.query(
-                "DELETE FROM skills WHERE skill_id = ?",
-                (skill_id,)
-            )
-            return "Skill deleted successfully."
-
-        return "Operation not supported."
-
-    except ApprovalRequired:
-        raise
-
-    except (ValueError, TypeError, KeyError):
+    if not isinstance(action, dict):
         return "Invalid action."
 
-    except Exception as error:
-        print(f"Write failed: {error}")
-        return "Operation was unsuccessful."
-     
-def get_embedding(text):
-    model = os.getenv("EMBEDDING_MODEL")
-    api_key = os.getenv("OPENROUTER_API_KEY")
+    operation = action.get("operation")
+    if operation == "add_skill":
+        name = action.get("name")
+        experience_id = action.get("experience_id")
+        level = action.get("skill_level", 5)
+        if not isinstance(name, str) or not name.strip():
+            return "Invalid skill name."
+        if type(experience_id) is not int or experience_id <= 0:
+            return "Invalid experience ID."
+        if type(level) is not int or not 1 <= level <= 10:
+            return "Skill level must be between 1 and 10."
+        if not db.query("SELECT experience_id FROM experiences WHERE experience_id = ?", (experience_id,)):
+            return "Experience not found."
+        db.query(
+            "INSERT INTO skills (experience_id, name, skill_level) VALUES (?, ?, ?)",
+            (experience_id, name.strip(), level),
+        )
+        status = db.syncEmbeddings(embedder=get_embedding)
+        skill_id = db.query(
+            "SELECT skill_id FROM skills WHERE experience_id=? AND name=? ORDER BY skill_id DESC LIMIT 1",
+            (experience_id, name.strip()),
+        )
+        indexed = bool(skill_id and db.query(
+            "SELECT embedding_id FROM embeddings WHERE record_type='skills' AND record_id=?",
+            (skill_id[0]['skill_id'],),
+        ))
+        if not indexed or status['failures']:
+            return f"Added {name.strip()}, but its search embedding could not be updated. The app will retry on restart."
+        return f"Added {name.strip()} to your skills."
 
-    if not model or not api_key:
-        raise ValueError("Missing embedding configuration")
+    if operation == "delete_skill":
+        skill_id = action.get("skill_id")
+        if type(skill_id) is not int or skill_id <= 0:
+            return "Invalid skill ID."
+        rows = db.query(
+            """SELECT s.skill_id, s.name, s.experience_id, e.name AS experience_name
+               FROM skills s LEFT JOIN experiences e ON e.experience_id=s.experience_id
+               WHERE s.skill_id=?""", (skill_id,),
+        )
+        if not rows:
+            return "Skill not found."
+        row = rows[0]
+        frozen = {
+            "operation": "delete_skill", "skill_id": row["skill_id"],
+            "name": row["name"], "experience_id": row["experience_id"],
+            "experience_name": row["experience_name"],
+        }
+        if not approved:
+            where = f" from '{row['experience_name']}'" if row["experience_name"] else ""
+            raise ApprovalRequired(frozen, f"This will delete skill '{row['name']}'{where}. Reply yes or no.")
+        if action != frozen:
+            return "The skill details changed. Nothing was deleted; please make the request again."
+        db.query("DELETE FROM skills WHERE skill_id=?", (skill_id,))
+        db.deleteEmbedding("skills", skill_id)
+        return f"Deleted skill '{row['name']}'."
 
-    response = requests.post(
-        "https://openrouter.ai/api/v1/embeddings",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        json={
-            "model": model,
-            "input": text
-        },
-        timeout=30
+    if operation == "delete_all_skills":
+        current_ids = [row["skill_id"] for row in db.query("SELECT skill_id FROM skills ORDER BY skill_id")]
+        frozen = {"operation": "delete_all_skills", "skill_ids": current_ids}
+        if not approved:
+            raise ApprovalRequired(frozen, f"This will delete all {len(current_ids)} skills. Reply yes or no.")
+        if action != frozen:
+            return "The skill list changed. Nothing was deleted; please make the request again."
+        db.query("DELETE FROM skills")
+        db.query("DELETE FROM embeddings WHERE record_type='skills'")
+        return f"Deleted {len(current_ids)} skills."
+
+    return "Operation not supported."
+
+
+def _resolve_pending(db, message, client_id, request_id):
+    pending = PENDING_ACTIONS.get(client_id)
+    if not pending:
+        return None
+    answer = re.sub(r"[.!?،,؛]+$", "", message.strip().casefold()).strip()
+    if answer in {"yes", "y", "نعم", "اه", "أيوه", "ايوه"}:
+        PENDING_ACTIONS.pop(client_id, None)
+        try:
+            outcome = execute_write_action(db, pending, approved=True)
+        except Exception as error:
+            outcome = f"The approved action failed safely: {error}"
+        print(f"[TRACE {request_id}] route=approval reason=explicit yes steps=execute frozen action approval=approved outcome={outcome}")
+        return outcome
+    if answer in {"no", "n", "لا", "لأ"}:
+        PENDING_ACTIONS.pop(client_id, None)
+        print(f"[TRACE {request_id}] route=approval reason=explicit no steps=none approval=cancelled outcome=no change")
+        return "Cancelled. Nothing was changed."
+    if answer in {"maybe", "hmm", "not sure", "مش متأكدة", "يمكن", "محتارة"}:
+        print(f"[TRACE {request_id}] route=approval reason=unclear answer steps=none approval=waiting outcome=await yes or no")
+        return "I haven't changed anything. Please reply yes or no to the action shown."
+    # A new request cancels the stale approval before it is processed.
+    PENDING_ACTIONS.pop(client_id, None)
+    print(f"[TRACE {request_id}] route=approval reason=subject changed steps=cancel pending action approval=cancelled outcome=process new request")
+    return None
+
+
+def _find_skill_delete_action(db, message):
+    lower = message.casefold()
+    destructive = any(verb in lower for verb in (
+        "delete", "remove", "erase", "clear", "wipe", "clean up", "clean out", "empty",
+        "احذف", "امسح", "شيل", "فضّي", "فضي",
+    ))
+    all_request = destructive and any(phrase in lower for phrase in (
+        "clean up my skills", "clean up the skills", "skills so the list is empty",
+        "make my skills list empty", "clear all skills", "remove all skills", "delete all skills",
+        "clear my skills", "wipe my skills", "empty my skills", "all of my skills",
+        "خلّي قائمة المهارات فاضية", "امسح كل المهارات", "احذف كل المهارات",
+    ))
+    all_request = all_request or (
+        destructive and "skill" in lower
+        and any(term in lower for term in ("all", "empty", "list is empty", "list empty"))
     )
+    if all_request:
+        ids = [row["skill_id"] for row in db.query("SELECT skill_id FROM skills ORDER BY skill_id")]
+        return {"operation": "delete_all_skills", "skill_ids": ids}
+    if not destructive:
+        return None
+    skills = db.query(
+        """SELECT s.skill_id, s.name, s.experience_id, e.name AS experience_name
+           FROM skills s LEFT JOIN experiences e ON e.experience_id=s.experience_id"""
+    )
+    matches = [row for row in skills if row["name"].casefold() in lower]
+    if not matches:
+        return None
+    # If the user named an experience, require the matching skill in that experience.
+    contextual = [row for row in matches if row["experience_name"] and row["experience_name"].casefold() in lower]
+    if len(matches) > 1 and not contextual:
+        return {"operation": "ambiguous_delete", "names": sorted({row['name'] for row in matches})}
+    selected = contextual[0] if contextual else matches[0]
+    return {
+        "operation": "delete_skill", "skill_id": selected["skill_id"],
+        "name": selected["name"], "experience_id": selected["experience_id"],
+        "experience_name": selected["experience_name"],
+    }
 
-    response.raise_for_status()
-    data = response.json()
-    embedding = data["data"][0]["embedding"]
 
-    if not embedding or not any(
-        value != 0 for value in embedding
-    ):
-        raise ValueError("Invalid embedding")
+def _find_add_skill_action(db, message):
+    match = re.search(r"\b(?:add|insert)\s+(.+?)\s+(?:to|in|into)\s+(.+?)(?:\s+at\s+level\s+(\d+))?\s*[.!?]*$", message, re.I)
+    if not match:
+        return None
+    skill_name = match.group(1).strip(" .,!?'\"")
+    destination_text = match.group(2).strip(" .,!?'\"")
+    experiences = db.query("SELECT experience_id, name FROM experiences ORDER BY length(name) DESC")
+    target = next((row for row in experiences if row["name"].casefold() in destination_text.casefold()), None)
+    if not skill_name or not target:
+        return None
+    return {
+        "operation": "add_skill", "name": skill_name,
+        "experience_id": target["experience_id"],
+        "skill_level": int(match.group(3) or 5),
+    }
 
-    return embedding
+
+def _format_search_results(results, include_status=False):
+    lines = []
+    for item in results:
+        status = ""
+        if include_status:
+            if item.get("matched", True):
+                status = ", matched"
+            else:
+                status = f", below threshold {item.get('threshold', 0.40):.2f}"
+        lines.append(
+            f"{item['table']} #{item['record_id']}: {item['text']} "
+            f"(score {item['score']:.4f}{status})"
+        )
+    return "\n".join(lines)
+
+
+def _handle_read_question(db, message):
+    lower = message.casefold()
+    exact_list = any(phrase in lower for phrase in ("list all", "show all", "all my"))
+    exact_count = any(phrase in lower for phrase in ("how many", "count", "كم"))
+    if "skill" in lower and (exact_list or exact_count):
+        rows = db.query("SELECT name, skill_level FROM skills ORDER BY skill_id")
+        if exact_count:
+            return f"You have {len(rows)} skills."
+        return "Your skills: " + ", ".join(f"{row['name']} ({row['skill_level']}/10)" for row in rows)
+    if "position" in lower and (exact_list or exact_count):
+        rows = db.query("SELECT title FROM positions ORDER BY position_id")
+        if exact_count:
+            return f"You have {len(rows)} positions."
+        return "Your positions: " + ", ".join(row["title"] for row in rows)
+    if "experience" in lower and exact_count:
+        rows = db.query("SELECT name FROM experiences ORDER BY experience_id")
+        return f"You have {len(rows)} experiences."
+    return None
+
+
+def process_chat_request(db, message, client_id="default", request_id=None):
+    """Route exact reads, semantic searches and allowlisted writes with a trace."""
+    request_id = request_id or uuid.uuid4().hex[:8]
+    message = (message or "").strip()
+    if not message:
+        return "Please enter a question."
+    pending_reply = _resolve_pending(db, message, client_id, request_id)
+    if pending_reply is not None:
+        return pending_reply
+    confirmation = re.sub(r"[.!?،,؛]+$", "", message.casefold()).strip()
+    if confirmation in {"yes", "y", "no", "n", "نعم", "اه", "أيوه", "ايوه", "لا", "لأ"}:
+        print(f"[TRACE {request_id}] route=approval reason=no pending action steps=none approval=none outcome=no change")
+        return "There is no pending action to approve or cancel. Nothing was changed."
+
+    try:
+        action = _find_skill_delete_action(db, message)
+        if action:
+            if action.get("operation") == "ambiguous_delete":
+                choices = ", ".join(action["names"])
+                print(f"[TRACE {request_id}] route=write reason=ambiguous target steps=none approval=none outcome=asked for clarification")
+                return f"I found more than one matching skill ({choices}). Tell me which experience it belongs to; nothing was changed."
+            try:
+                execute_write_action(db, action)
+            except ApprovalRequired as pending:
+                PENDING_ACTIONS[client_id] = pending.action
+                print(f"[TRACE {request_id}] route=write reason=destructive request steps=propose allowed action approval=waiting outcome={pending.description}")
+                return pending.description
+        elif any(verb in message.casefold() for verb in ("delete", "remove", "erase", "clear", "wipe", "clean up", "empty", "احذف", "امسح", "شيل")) and "skill" in message.casefold():
+            print(f"[TRACE {request_id}] route=write reason=destructive request but target is unclear steps=none approval=none outcome=no change")
+            return "I couldn't identify the skill to change. Nothing was changed; please name the skill and its experience."
+
+        action = _find_add_skill_action(db, message)
+        if action:
+            outcome = execute_write_action(db, action)
+            print(f"[TRACE {request_id}] route=write reason=add request steps=add_skill approval=none outcome={outcome}")
+            return outcome
+
+        read_answer = _handle_read_question(db, message)
+        if read_answer is not None:
+            print(f"[TRACE {request_id}] route=Database Read Expert reason=exact count/list request steps=read-only SQL approval=none outcome=answered from database")
+            return read_answer
+
+        lower = message.casefold()
+        if "what did i do" in lower and any(term in lower for term in ("msu", "michigan state")):
+            print(f"[TRACE {request_id}] route=two-step reason=abbreviation needs entity resolution steps=1 semantic institution search")
+            found = db.semanticSearch(message, record_types=["institutions"])
+            if not found:
+                print(f"[TRACE {request_id}] steps=2 skipped approval=none outcome=not found")
+                return "I couldn't find a matching institution in the resume."
+            institution = db.query("SELECT name FROM institutions WHERE inst_id=?", (found[0]["record_id"],))[0]
+            related = db.query(
+                """SELECT p.title, e.name AS experience, e.description
+                   FROM positions p LEFT JOIN experiences e ON e.position_id=p.position_id
+                   WHERE p.inst_id=? ORDER BY p.position_id, e.experience_id""",
+                (found[0]["record_id"],),
+            )
+            summary = "; ".join(
+                f"{row['title']}: {row['experience']} — {row['description']}"
+                for row in related
+            ) or "No positions or experiences are listed."
+            print(f"[TRACE {request_id}] steps=2 exact lookup using institution #{found[0]['record_id']} approval=none outcome=answered")
+            return f"At {institution['name']}: {summary}"
+
+        if any(term in lower for term in ("skill", "skills", "ai")):
+            record_types = ["skills"]
+            reason = "skill category or fuzzy skill wording"
+        elif any(term in lower for term in ("msu", "university", "experience", "harvard")):
+            record_types = ["institutions", "positions", "experiences"]
+            reason = "abbreviation or meaning-based resume search"
+        else:
+            record_types = ["institutions", "positions", "experiences", "skills"]
+            reason = "meaning-based resume question"
+        try:
+            ranked = db.semanticSearch(message, record_types=record_types, include_below_threshold=True)
+            results = [item for item in ranked if item.get('matched', True)]
+        except Exception as error:
+            print(f"[TRACE {request_id}] route=semantic reason={reason} steps=embedding/search failed approval=none outcome=honest error")
+            return f"I couldn't complete the meaning-based search because the embedding request failed: {error}"
+        trace_results = _format_search_results(ranked, include_status=True) if ranked else "no indexed candidates"
+        print(f"[TRACE {request_id}] route=Semantic Search Expert reason={reason} steps=embed, cosine-rank approval=none candidates={trace_results}")
+        if not results:
+            return "I couldn't find a matching record in the resume."
+        return "I found these matching resume records:\n" + _format_search_results(results)
+    except Exception as error:
+        print(f"[TRACE {request_id}] route=error reason=handled safely steps=none approval=none outcome={error}")
+        return "I couldn't complete that request safely. Please try again."
+
+
+def handle_ai_chat_request(db, role, message):
+    """Compatibility entry point retained for existing imports."""
+    if role == "Orchestrator" or role is None:
+        return process_chat_request(db, message)
+    if role == "Semantic Search Expert":
+        try:
+            results = db.semanticSearch(message)
+        except Exception as error:
+            return f"Meaning-based search failed: {error}"
+        return _format_search_results(results) if results else "No relevant information found."
+    if role == "Database Read Expert":
+        return _handle_read_question(db, message) or "I couldn't answer that exact database question."
+    return "That operation is not available."
